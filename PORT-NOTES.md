@@ -1,0 +1,128 @@
+# Port notes
+
+Implemented from `docs/PORTING.md` and the read-only TypeScript reference: `mattermost.ts`, `server.ts`, `inbound.ts`, their tests, `access.ts`, and the production TUI bridge document. All writes, build caches, and test state for this work stayed inside the Rust repository. No production credentials or deployment endpoints were used.
+
+## SDK and dependency findings
+
+`CARGO_HOME="$PWD/.cargo-home" cargo info rmcp` queried crates.io and downloaded **rmcp 3.12.1**. Registry metadata identifies `modelcontextprotocol/rust-sdk` as its repository, Apache-2.0 licensing, and Rust 1.88 as its minimum. The crate is pinned exactly, with resolved transitive versions in Cargo.lock. The crates.io HTML page required JavaScript and a direct registry API request returned HTTP 403; Cargo's registry lookup succeeded. No version was guessed.
+
+SDK source inspection found `CustomNotification`, `ServerNotification::CustomNotification`, `ClientNotification::CustomNotification`, `Peer::send_notification`, and `ServerHandler::on_custom_notification`. Both experimental methods and the incoming permission request use these APIs. Stdio, JSON-RPC dispatch, initialization, and tool responses remain SDK-owned. No hand-written protocol fallback or extra transport layer was needed.
+
+A final regex review also restricted case folding of verdict words and IDs to ASCII. Rust regex Unicode case folding would otherwise admit non-alphabet characters such as the Kelvin sign or long s; regression cases now reject them.
+
+Concrete SDK friction: the first build failed because the older `Content::text` spelling no longer exists; 3.12.1 uses `ContentBlock::text`. `call_tool` returns `CallToolResponse`, so a `CallToolResult` is converted with `.into()`. `get_info` returns `ServerConfig`. These were resolved by reading the downloaded SDK source. Exact tool schemas/descriptions and instructions are separate static assets, transcribed from the reference, avoiding macro-generated schema differences. The real SDK client's stdio test compares the wire definitions against those assets. Client/child-process SDK features are development dependencies only; the production dependency enables server and stdio features without SDK defaults.
+
+Library choices:
+
+- Tokio owns tasks, timers, channels, cancellation, and network I/O.
+- reqwest 0.12.28 supplies pooled REST requests with Rustls and JSON. Requests have a 30-second timeout, carry bearer authentication, and reject redirects. Error text reports HTTP status without copying remote bodies or configured URLs into logs.
+- tokio-tungstenite 0.28.0 supplies the production websocket and Rustls/WebPKI TLS support. It offers stream/sink integration with Tokio, so no alternative websocket stack or manual framing was needed. The test-only Axum server transitively uses a separate tungstenite version.
+- serde/serde_json handle wire structures; regex handles the exact verdict pattern and transcript newline collapsing; chrono renders UTC timestamps.
+- tracing writes to stderr. SDK logs are filtered to warnings because its informational notification logs include payload contents.
+
+Rust 1.95.0 / Cargo 1.95.0, edition 2024, compiled successfully. No edition fallback or unsafe code was necessary. `std::fs::File::lock` and `OpenOptions::create_new` avoid direct Unix APIs; no platform-specific locking implementation is present. Only Linux was exercised.
+
+## Task, ordering, and state design
+
+One websocket supervisor owns the socket, sequence counter, backoff, and delivered-ID cache. Both a close and a keepalive failure break the same loop into one reconnect delay. Ownership eliminates the callback race that needed the reference's per-socket `lost` flag. The delay sequence is 1, 2, 4, 8, 16, 30, 30… seconds; successful websocket connection resets it.
+
+The supervisor polls a pinned backfill future alongside incoming frames and ping ticks. Live posts are held in arrival order until the snapshot and username lookup complete. Backfill posts are sorted oldest-first, then the held queue passes through the same 500-ID delivery cache. An implementation review caught an ordering hazard: on socket loss during backfill, flushing newer live posts first could move the saved position past history. The supervisor now finishes that backfill attempt before flushing held posts; a dedicated regression test covers it.
+
+A bounded 512-event Tokio channel connects the websocket worker to the serial inbound pipeline. The latter applies system filtering, sender access, disk claims, typing, and permission/chat routing before calling the SDK peer. This serial path makes delivery order explicit. The held-live vector is not bounded; prolonged/large bursts during backfill can consume memory. A blocked MCP consumer can fill the bounded channel and stall websocket processing. These are throughput limits, not claims of unlimited buffering.
+
+The bot ID is an async OnceCell; the channel team cache uses a mutex. Clones share the HTTP pool and caches. The typing task sends immediately and every four seconds, with a separate five-minute deadline that also interrupts an in-flight typing request. Its handle is aborted on every reply/post/react invocation and on normal server shutdown. Client disconnect or Ctrl-C cancels the websocket supervisor and drops the socket. SIGTERM uses the platform's normal process termination rather than an explicit graceful handler.
+
+Last-seen writes lock a sidecar, reload and compare the current timestamp, then atomically rename a temporary JSON file. This strengthens the reference's plain write against torn files and competing processes. Small filesystem operations are synchronous; they can block an executor thread on a slow filesystem. File handles release locks on drop. Writes are not fsynced, so crash/power-loss durability is not promised.
+
+Disk claims use atomic `create_new(true)`; `AlreadyExists` skips delivery, other errors log and fail open, as in the reference. Pruning sorts filesystem modification times and retains approximately 500 files. The standard `TMPDIR` override keeps subprocess integration tests and their claims inside the repository; ordinary operation defaults to the required `/tmp/mm-channel-dedup-CHANNEL_ID` path. Channel and post IDs used in paths are restricted to safe ASCII components.
+
+Borrow-checker friction was small and concrete: the fake HTTP handler moved its `Method` into a recorded request, then needed it for routing. Cloning that small value resolved E0382. The backfill future borrows an immutable client while mutable socket/cache state stays local to the supervisor. Shared `Arc` state and owned events avoided callback lifetime or self-referential-struct machinery. No unsafe workaround was used.
+
+## Contract decisions and reference differences
+
+The brief takes precedence where its contract differs from the TypeScript source:
+
+- `post` returns `sent`, rather than `sent to CHANNEL_ID`.
+- Search always prefixes the match count, including zero matches; the source omits the header for zero.
+- Cross-process dedupe applies to the notification path; the reference calls it only from tmux injection.
+- Every reply/post/react invocation cancels typing, including empty inputs and failed REST calls; the source cancels after success.
+
+Other deliberate differences: transcripts explicitly sort by timestamp instead of reversing API order; access.json is re-read per post instead of only at startup; state uses locking and atomic replacement; HTTP errors omit potentially sensitive response bodies; invalid ping settings and unsafe channel IDs fail startup. Emoji stripping removes all surrounding colons. Optional `.env` values are merged into configuration without mutating global process environment (which would require unsafe environment mutation in edition 2024).
+
+As in the reference, client-level echo/delivered-ID filtering and position persistence precede the server's inbound gating. The system filter is the first operation in that server pipeline. A suppressed or denied post can therefore advance the replay position without starting typing, claiming a disk marker, or notifying the agent. Permission verdicts start local typing just as accepted chat does; they are consumed as verdicts and never also forwarded as chat. The relay does not maintain an additional pending-request registry; the MCP client correlates request IDs.
+
+## Verification
+
+28 tests pass; zero failures and zero ignored tests. All seven reference client test behaviors and every in-scope inbound helper behavior are represented. The fake Mattermost server binds a Tokio TCP listener with Axum HTTP/websocket handling; the actual reqwest and websocket client paths run against it. It records bearer headers, bodies, query strings, socket actions, and connection attempts. No production-client methods are mocked.
+
+| Required behavior | Test evidence |
+| --- | --- |
+| 1. Ping and any-frame liveness | Configured ping interval, arbitrary invalid-JSON replies keeping the connection alive, and interval zero disabling pings. |
+| 2. Single loss path | Close near an unanswered ping produces one new connection; maximum concurrent connections remains one. |
+| 3. Backoff and reset | Real failed handshakes measure 1/2/4-second retry delays, then a successful connection resets the next delay to 1 second; a direct backoff test covers the 30-second cap. |
+| 4. Last-seen persistence | Live delivery advances state, older posts do not regress it, and competing writers retain the highest timestamp. |
+| 5. Backfill | Oldest-first replay, usernames, bot exclusion, every reconnect, fresh/corrupt state seeding without replay. |
+| 6. Live-hold | HTTP snapshot deliberately blocked while live posts arrive; ordering retained, including socket loss during backfill. |
+| 7. Delivered IDs | Live/backfill overlap and repeat frames deliver once; cache eviction at 500 entries. |
+| 8. Cross-process dedupe | Eight actual subprocesses race one claim: exactly one wins; pruning and path rejection tested. |
+| 9. System-event filtering | Default suppression, `all`, case-insensitive comma list, regular/custom posts, and gating before disk claims. |
+| 10. Sender gating | Missing/corrupt/open/allowlist cases, plus pipeline denial before claims. |
+| 11. Typing | Real HTTP calls under Tokio virtual time: exactly 75 sends before five minutes, then no more; every write tool cancels it. |
+| 12. Empty text | Both tools return exact errors without HTTP posts; also verified through real stdio. |
+| 13. Permissions | Prompt POST, nonfatal POST failure, allow/deny parsing, excluded `l`, and bidirectional stdio notifications. |
+| 14. Formatting | UTC minute timestamps, oldest-first ordering, names/fallback IDs, newline collapse, blank and empty histories. |
+
+Additional tests cover REST auth/bodies, history limits, search channel filtering and team caching, username failure fallback, malformed frames, inbound prefix preservation, environment precedence, and missing-config exit status/stdout cleanliness.
+
+The official SDK client launches the real compiled binary with `TokioChildProcess`, initializes it, checks all five tool definitions, calls every tool, receives chat, sends a permission request, and receives the verdict. This verifies stdio interoperability with a real protocol client. No manual Claude Code, Hermes, or other interactive UI session was tested. One early startup assertion incorrectly expected URL to be the first missing variable; configuration validates channel ID first. The assertion was corrected; startup already exited with the required status and a clear message.
+
+Final checks after the ASCII verdict-alphabet correction (Cargo cache kept under `.cargo-home`):
+
+```text
+cargo build
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.29s
+
+cargo clippy --all-targets -- -D warnings
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.74s
+
+cargo test
+Finished `test` profile [unoptimized + debuginfo] target(s) in 1.73s
+client:  12 passed; 0 failed; 0 ignored; finished in 8.07s
+inbound: 10 passed; 0 failed; 0 ignored; finished in 0.26s
+server:   4 passed; 0 failed; 0 ignored; finished in 0.06s
+stdio:    2 passed; 0 failed; 0 ignored; finished in 0.07s
+```
+
+The library/binary unit and doc-test harnesses also passed, with zero tests; the 28 tests live in integration targets. All commands exited 0. Clippy emitted no warnings. `cargo fmt --all` was applied.
+
+## Measurements
+
+Measured locally on Linux with Rust 1.95.0; these are individual observations, not benchmark distributions.
+
+| Item | Observed result |
+| --- | --- |
+| Rust production source, `wc -l src/*.rs` | 835 lines, including comments/blank lines. |
+| Static contract assets | 89-line tools.json and 13-line instructions text (no final newline). |
+| Rust test source including shared TCP fixture | 1,071 lines. |
+| Reference production files: mattermost.ts/server.ts/inbound.ts/access.ts | 1,590 lines. |
+| Reference mattermost.test.ts/inbound.test.ts | 401 lines. |
+| Final stripped release binary | 9,366,600 bytes (8.93 MiB). |
+| Debug binary after test-feature unification | 132,101,936 bytes (125.98 MiB), including debug information. |
+| First release-profile build, dependencies already downloaded | Cargo reported 23.06 s; `/usr/bin/time -p` reported `real 22.00`, `user 209.53`, `sys 23.14`. |
+| Final release rebuild after the verdict correction | Cargo reported 9.65 s. |
+| Final incremental debug build | Cargo reported 2.29 s. |
+| One debug-binary launch + SDK initialize handshake | 7.175491 ms in the stdio test. |
+
+Release settings are `strip = true`, `lto = "thin"`. The two build timing instruments differ; the literal readings above are retained rather than reconciling them into a claimed benchmark. No fully cold download/build or TypeScript runtime performance benchmark was made. Source counts exclude Cargo.lock, documentation, and generated dependencies. The reference includes substantial excluded tmux/attachment code, so the smaller Rust source count is not a language-efficiency comparison.
+
+MCP initialization does not wait for Mattermost networking: the client starts the HTTP identity lookup/websocket worker after the MCP handshake. Actual inbound readiness additionally depends on REST, websocket connection, backfill, and username lookup latency. The startup sample measures MCP readiness only. There is no external runtime or child process on the production path.
+
+## Limits, omitted scope, and Rust findings
+
+No core tool or required behavior is stubbed. No live production integration, sustained load test, power-loss test, Windows/macOS run, or adversarial filesystem test was performed. TLS code builds, but local fixture traffic is plaintext; certificate/proxy deployment behavior is unverified.
+
+Inherited delivery limits matter: a single newest-50 backfill page cannot recover longer outages; strict `create_at > last.create_at` excludes distinct posts at the saved timestamp. Initial seeding can similarly miss history if the initial REST fetch fails before a newer live post advances state. State persistence and disk claiming happen before the MCP notification is acknowledged: a crash or failed output in that window can suppress replay. Pruned claims allow old duplicates to be delivered again. Exactly-once delivery is not guaranteed. There is no explicit websocket handshake timeout beyond underlying network behavior, although cancellation interrupts a pending connect. Typing is best-effort.
+
+Excluded and absent: all tmux injection/idle detection/queue/direct-command paths, attachment downloads and file refs, GlitchTip/Sentry, and cross-process typing stop-marker broadcasting. Attachment-only live events remain empty messages, matching the source with downloads disabled. No Tailscale HTTP/SSE transport, feature flag, or FFI experiment was added. That optional stretch goal was not attempted; this port makes no claim that native Tailscale embedding is infeasible.
+
+Rust made socket lifecycle ownership, typed malformed-event rejection, cancellation, portable atomic claims, and shared caches straightforward. Rust made SDK version-specific response types and async ownership boundaries more explicit work; compile times and dependency feature unification also required attention. Those costs are visible in the measured builds. There were no unresolved borrow-checker blockers and no need to abandon the official SDK.
