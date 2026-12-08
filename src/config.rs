@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 #[derive(Clone)]
@@ -56,7 +56,10 @@ impl Config {
             ping_interval: Duration::from_millis(
                 env.get("MATTERMOST_PING_INTERVAL_MS")
                     .map(|s| s.parse())
-                    .transpose()?
+                    .transpose()
+                    .map_err(|_| {
+                        anyhow!("MATTERMOST_PING_INTERVAL_MS must be a non-negative integer")
+                    })?
                     .unwrap_or(30_000),
             ),
             system_events: env

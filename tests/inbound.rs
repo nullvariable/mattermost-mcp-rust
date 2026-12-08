@@ -111,6 +111,10 @@ fn config_required_vars_dotenv_precedence_and_defaults() {
             .ping_interval
             .is_zero()
     );
+    let mut bad_ping = vars.clone();
+    bad_ping.insert("MATTERMOST_PING_INTERVAL_MS".into(), "soon".into());
+    let error = Config::from_map(bad_ping).err().unwrap().to_string();
+    assert!(error.contains("MATTERMOST_PING_INTERVAL_MS"), "{error}");
     vars.insert("MATTERMOST_CHANNEL_ID".into(), "../bad".into());
     assert!(Config::from_map(vars).is_err());
 }

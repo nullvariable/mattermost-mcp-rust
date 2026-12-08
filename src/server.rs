@@ -85,38 +85,60 @@ impl Server {
         if matches!(name, "reply" | "post" | "react") {
             self.stop_typing().await;
         }
-        let result: Result<String> = async {
-            let string = |key: &str| args[key].as_str().unwrap_or("");
-            match name {
-                "reply" | "post" => {
-                    let text = string("text");
-                    if text.trim().is_empty() { bail!("{name} text is empty. Do not call the {name} tool with empty text — stay silent instead."); }
-                    let channel = if name == "reply" { string("channel_id") } else { &self.client.config.channel };
-                    if channel.is_empty() { bail!("reply requires channel_id"); }
-                    self.client.post(channel,text).await?;
-                    Ok("sent".into())
-                }
-                "react" => {
-                    if string("post_id").is_empty() || string("emoji").is_empty() { bail!("react requires both post_id and emoji"); }
-                    self.client.react(string("post_id"),string("emoji")).await?;
-                    Ok("reacted".into())
-                }
-                "history" => {
-                    let posts = self.client.posts(args["limit"].as_f64().unwrap_or(50.0)).await?;
-                    Ok(inbound::format_posts(&posts,&self.client.usernames(&posts).await))
-                }
-                "search" => {
-                    let query = string("query").trim();
-                    if query.is_empty() { bail!("search requires a non-empty query"); }
-                    let posts = self.client.search(query).await?;
-                    Ok(format!("{} match(es) for \"{query}\":\n{}",posts.len(),inbound::format_posts(&posts,&self.client.usernames(&posts).await)))
-                }
-                _ => bail!("unknown tool: {name}"),
-            }
-        }.await;
-        match result {
+        match self.dispatch(name, &args).await {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("error: {e}"))]),
+        }
+    }
+    async fn dispatch(&self, name: &str, args: &Value) -> Result<String> {
+        let string = |key: &str| args[key].as_str().unwrap_or("");
+        match name {
+            "reply" | "post" => {
+                let text = string("text");
+                if text.trim().is_empty() {
+                    bail!(
+                        "{name} text is empty. Do not call the {name} tool with empty text — stay silent instead."
+                    );
+                }
+                let channel = if name == "reply" {
+                    string("channel_id")
+                } else {
+                    &self.client.config.channel
+                };
+                if channel.is_empty() {
+                    bail!("reply requires channel_id");
+                }
+                self.client.post(channel, text).await?;
+                Ok("sent".into())
+            }
+            "react" => {
+                let (post_id, emoji) = (string("post_id"), string("emoji"));
+                if post_id.is_empty() || emoji.is_empty() {
+                    bail!("react requires both post_id and emoji");
+                }
+                self.client.react(post_id, emoji).await?;
+                Ok("reacted".into())
+            }
+            "history" => {
+                let limit = args["limit"].as_f64().unwrap_or(50.0);
+                let posts = self.client.posts(limit).await?;
+                let names = self.client.usernames(&posts).await;
+                Ok(inbound::format_posts(&posts, &names))
+            }
+            "search" => {
+                let query = string("query").trim();
+                if query.is_empty() {
+                    bail!("search requires a non-empty query");
+                }
+                let posts = self.client.search(query).await?;
+                let names = self.client.usernames(&posts).await;
+                Ok(format!(
+                    "{} match(es) for \"{query}\":\n{}",
+                    posts.len(),
+                    inbound::format_posts(&posts, &names)
+                ))
+            }
+            _ => bail!("unknown tool: {name}"),
         }
     }
     pub async fn permission_request(&self, notification: CustomNotification) {

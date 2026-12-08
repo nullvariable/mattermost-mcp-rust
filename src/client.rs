@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{Mutex, OnceCell, mpsc},
+    sync::{OnceCell, mpsc},
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +39,7 @@ pub struct Client {
     pub config: Arc<Config>,
     http: reqwest::Client,
     bot: Arc<OnceCell<String>>,
-    team: Arc<Mutex<Option<String>>>,
+    team: Arc<OnceCell<String>>,
 }
 impl Client {
     pub fn new(config: Config) -> Result<Self> {
@@ -53,7 +53,7 @@ impl Client {
                 .no_proxy()
                 .build()?,
             bot: Arc::new(OnceCell::new()),
-            team: Arc::new(Mutex::new(None)),
+            team: Arc::new(OnceCell::new()),
         })
     }
     async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
@@ -100,7 +100,12 @@ impl Client {
         Ok(())
     }
     pub async fn react(&self, post: &str, emoji: &str) -> Result<()> {
-        self.request(Method::POST, "/reactions", Some(json!({"user_id": self.bot_id().await?, "post_id":post,"emoji_name":emoji.trim_matches(':')}))).await?;
+        let body = json!({
+            "user_id": self.bot_id().await?,
+            "post_id": post,
+            "emoji_name": emoji.trim_matches(':'),
+        });
+        self.request(Method::POST, "/reactions", Some(body)).await?;
         Ok(())
     }
     pub async fn posts(&self, limit: f64) -> Result<Vec<Post>> {
@@ -116,27 +121,25 @@ impl Client {
                 None,
             )
             .await?;
-        Ok(parse_posts(v))
+        Ok(parse_posts(&v))
     }
     pub async fn search(&self, terms: &str) -> Result<Vec<Post>> {
-        let mut team = self.team.lock().await;
-        if team.is_none() {
-            let v = self
-                .request(
-                    Method::GET,
-                    &format!("/channels/{}", self.config.channel),
-                    None,
-                )
-                .await?;
-            *team = Some(
+        let team_id = self
+            .team
+            .get_or_try_init(|| async {
+                let v = self
+                    .request(
+                        Method::GET,
+                        &format!("/channels/{}", self.config.channel),
+                        None,
+                    )
+                    .await?;
                 v["team_id"]
                     .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("channel missing team_id"))?
-                    .into(),
-            );
-        }
-        let team_id = team.as_ref().unwrap().clone();
-        drop(team);
+                    .map(String::from)
+                    .ok_or_else(|| anyhow::anyhow!("channel missing team_id"))
+            })
+            .await?;
         let v = self
             .request(
                 Method::POST,
@@ -144,7 +147,7 @@ impl Client {
                 Some(json!({"terms":terms,"is_or_search":false})),
             )
             .await?;
-        Ok(parse_posts(v)
+        Ok(parse_posts(&v)
             .into_iter()
             .filter(|p| p.channel_id == self.config.channel)
             .collect())
@@ -327,7 +330,7 @@ fn websocket_url(base: &str) -> String {
         _ => format!("{base}/api/v4/websocket"),
     }
 }
-fn parse_posts(v: Value) -> Vec<Post> {
+fn parse_posts(v: &Value) -> Vec<Post> {
     v["order"]
         .as_array()
         .into_iter()
