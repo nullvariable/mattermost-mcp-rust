@@ -80,6 +80,8 @@ fn permission_regex_excludes_l_and_consumes_only_full_matches() {
     assert_eq!(verdict("n abcde").unwrap()["behavior"], "deny");
     for s in [
         "yes abcle",
+        "yes abcKe",
+        "yeſ abcde",
         "yes abcd",
         "yes abcdef",
         "say yes abcde",

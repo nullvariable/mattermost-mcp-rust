@@ -31,8 +31,9 @@ pub fn allowed(path: &Path, user: &str) -> bool {
             .is_some_and(|ids| ids.iter().any(|id| id == user))
 }
 pub fn verdict(message: &str) -> Option<Value> {
-    static RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$").unwrap());
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*((?i-u:y|yes|n|no))\s+((?i-u:[a-km-z]{5}))\s*$").unwrap()
+    });
     let c = RE.captures(message)?;
     Some(
         json!({"request_id": c[2].to_lowercase(), "behavior": if c[1].to_lowercase().starts_with('y') { "allow" } else { "deny" }}),
