@@ -36,6 +36,7 @@ pub async fn run(config: Config, ts: auth::Config) -> Result<()> {
     let mut listener = None;
     let mut tasks = tokio::task::JoinSet::new();
     let mut server_handle = None;
+    let dead = node.dead.clone();
     let work = async {
         if let Some(expected) = &ts.expected_device {
             let pin = PinnedService::new(node.api.clone(), &config.url, expected)
@@ -83,7 +84,7 @@ pub async fn run(config: Config, ts: auth::Config) -> Result<()> {
         }
         Ok(())
     };
-    let result = tokio::select! { result = work => result, _ = stop.cancelled() => Ok(()) };
+    let result = tokio::select! { result = work => result, _ = stop.cancelled() => Ok(()), _ = dead.cancelled() => Err(anyhow::anyhow!("[tsnet] child tailscaled exited; terminating bridge")) };
     stop.cancel();
     if let Some(ref server) = server_handle {
         server.stop_typing().await;

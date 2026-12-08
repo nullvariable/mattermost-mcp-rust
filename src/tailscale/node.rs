@@ -7,12 +7,14 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 pub struct Node {
     pub api: LocalApi,
-    child: Child,
+    shutdown: CancellationToken,
+    pub dead: CancellationToken,
+    monitor: tokio::task::JoinHandle<()>,
     state: PathBuf,
     socket: PathBuf,
     path: OsString,
@@ -69,7 +71,7 @@ impl Node {
         };
         let socket = state.join("tailscaled.sock");
         let api = LocalApi::new(&socket)?;
-        let child = command("tailscaled", &state, &path)
+        let mut child = command("tailscaled", &state, &path)
             .args([
                 "--tun=userspace-networking".into(),
                 format!("--state={}", state.join("tailscaled.state").display()),
@@ -81,9 +83,26 @@ impl Node {
             .spawn()
             .map_err(|_| anyhow::anyhow!("Could not start child tailscaled"))?;
         lock.0 = None;
+        let shutdown = CancellationToken::new();
+        let dead = CancellationToken::new();
+        let child_stop = shutdown.clone();
+        let child_dead = dead.clone();
+        let monitor = tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => { child_dead.cancel(); },
+                _ = child_stop.cancelled() => {
+                    if let Some(id) = child.id() {
+                        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(id as i32), nix::sys::signal::Signal::SIGTERM);
+                    }
+                    if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() { let _ = child.kill().await; }
+                }
+            }
+        });
         let mut node = Self {
             api,
-            child,
+            shutdown,
+            dead,
+            monitor,
             state,
             socket,
             path,
@@ -93,7 +112,7 @@ impl Node {
             let mut ready = false;
             for _ in 0..100 {
                 ensure!(
-                    node.child.try_wait()?.is_none(),
+                    !node.dead.is_cancelled(),
                     "Child tailscaled exited during startup"
                 );
                 if node.api.get("/localapi/v0/status").await.is_ok() {
@@ -138,7 +157,7 @@ impl Node {
             drop(dir);
             Ok(())
         };
-        let startup = tokio::select! { result = startup => result, _ = stop.cancelled() => Err(anyhow::anyhow!("Tailscale startup cancelled")) };
+        let startup = tokio::select! { result = startup => result, _ = stop.cancelled() => Err(anyhow::anyhow!("Tailscale startup cancelled")), _ = node.dead.cancelled() => Err(anyhow::anyhow!("Child tailscaled exited during startup")) };
         if let Err(e) = startup {
             node.close().await;
             return Err(e);
@@ -170,25 +189,15 @@ impl Node {
         ])
         .await
     }
-    pub async fn exited(&mut self) {
-        let _ = self.child.wait().await;
+    pub async fn exited(&self) {
+        self.dead.cancelled().await;
     }
     pub async fn close(&mut self) {
         if !self.locked {
             return;
         }
-        if let Some(id) = self.child.id() {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(id as i32),
-                nix::sys::signal::Signal::SIGTERM,
-            );
-        }
-        if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
-        }
+        self.shutdown.cancel();
+        let _ = (&mut self.monitor).await;
         let _ = std::fs::remove_dir(self.state.join("owner.lock"));
         self.locked = false;
     }
@@ -196,8 +205,8 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         if self.locked {
-            // Cancellation/panic fallback: kill before releasing state ownership.
-            let _ = self.child.start_kill();
+            // Cancellation/panic fallback: ask the monitor to terminate the child.
+            self.shutdown.cancel();
             // Preserve lock on abnormal cancellation until supervisor verifies death.
         }
     }

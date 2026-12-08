@@ -25,6 +25,8 @@ def answer(c):
             if not part: return
             data += part
         body = b'{"BackendState":"Running"}'
+        if b'/whois?' in data:
+            body = b'{"Node":{"StableID":"node-fixture","Hostinfo":{"Hostname":"fixture-device"},"Tags":[]}}' 
         c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body)
 while True:
     c, _ = s.accept()

@@ -837,3 +837,162 @@ async fn verified_connect_carries_https_and_wss_with_tls_validation() {
     proxy.close().await;
     task.abort();
 }
+#[tokio::test]
+async fn runtime_fans_notifications_to_stdio_and_http_and_cleans_on_child_death() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mm = common::Fake::new().await;
+    let f = Executables::new();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mattermost-mcp"))
+        .env_clear()
+        .env("PATH", &f.path)
+        .env("MATTERMOST_STATE_DIR", f._dir.path())
+        .env("TMPDIR", f._dir.path())
+        .env("MATTERMOST_URL", &mm.url)
+        .env("MATTERMOST_BOT_TOKEN", "token-placeholder")
+        .env("MATTERMOST_CHANNEL_ID", "channel-placeholder")
+        .env("MATTERMOST_TSNET_AUTHKEY", "tskey-auth-PLACEHOLDER")
+        .env("MATTERMOST_TSNET_LISTEN", ":8443")
+        .env("MATTERMOST_TSNET_ALLOW", "*")
+        .env("MATTERMOST_TSNET_HOSTNAME", "fixture-bridge")
+        .env("MATTERMOST_TSNET_STATE_DIR", &f.config.state_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    input
+        .write_all(format!("{}\n", init()).as_bytes())
+        .await
+        .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(line.contains("instructions"));
+    input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let commands = f.commands();
+    let backend = commands.last().unwrap().last().unwrap();
+    let url = format!("{backend}/mcp");
+    let c = reqwest::Client::new();
+    let r = request(&c, &url).json(&init()).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let id = r.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+    let _ = r.text().await.unwrap();
+    request(&c, &url)
+        .header("mcp-session-id", &id)
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+    let mut sse = c
+        .get(&url)
+        .header("x-forwarded-for", "100.64.0.10")
+        .header("mcp-session-id", &id)
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), 200);
+    common::wait(|| mm.state.backfills.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+    // Exercise incoming custom permission requests on the remote SDK session.
+    request(&c,&url).header("mcp-session-id",&id).json(&json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission_request","params":{"request_id":"abcde","tool_name":"fixture","description":"fixture description","input_preview":"fixture"}})).send().await.unwrap();
+    common::wait(|| !mm.requests("/api/v4/posts").is_empty()).await;
+    let event = common::post("tailnet-fixture-post", 1234);
+    mm.send(&event);
+    let notification = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(notification.contains("notifications/claude/channel"));
+    assert!(notification.contains("tailnet-fixture-post"));
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut text = String::new();
+        while !text.contains("tailnet-fixture-post") {
+            text.push_str(&String::from_utf8_lossy(
+                &sse.chunk().await.unwrap().unwrap(),
+            ));
+        }
+        text
+    })
+    .await
+    .unwrap();
+    assert!(event.contains("notifications/claude/channel"));
+    // stdin EOF leaves remote sessions available.
+    drop(input);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    let daemon: Value =
+        serde_json::from_slice(&std::fs::read(f.config.state_dir.join("daemon.json")).unwrap())
+            .unwrap();
+    let pid = daemon["pid"].as_i64().unwrap() as i32;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    f.clean();
+    assert!(c.get(&url).send().await.is_err());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .await
+        .unwrap();
+    assert!(err.contains("child tailscaled exited"));
+    assert!(!err.contains("tskey-auth-PLACEHOLDER"));
+}
+#[tokio::test]
+async fn cancellation_during_join_cleans_child_key_and_lock() {
+    let f = Executables::new();
+    // Allow reset, hang only up so cancellation exercises the temporary key.
+    let cli = f._dir.path().join("bin/tailscale");
+    let body = std::fs::read_to_string(&cli)
+        .unwrap()
+        .replace("if (state / 'hang-cli').exists():", "if args[1] == 'up':");
+    std::fs::write(cli, body).unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cancel = stop.clone();
+    let state = f.config.state_dir.clone();
+    let cancelling = tokio::spawn(async move {
+        common::wait(|| state.join("cli-pid").exists()).await;
+        cancel.cancel();
+    });
+    assert!(
+        Node::start_cancellable(&f.config, f.path.clone(), stop)
+            .await
+            .is_err()
+    );
+    cancelling.await.unwrap();
+    f.clean();
+    assert!(f.config.state_dir.join("terminated").exists());
+}
+#[test]
+fn dotenv_tsnet_values_use_existing_loader_and_process_precedence() {
+    let d = common::tempdir();
+    std::fs::write(d.path().join(".env"),"MATTERMOST_TSNET_AUTHKEY=tskey-auth-PLACEHOLDER\nMATTERMOST_TSNET_LISTEN=:8443\nMATTERMOST_TSNET_ALLOW=\n").unwrap();
+    let mut values = HashMap::from([(
+        "MATTERMOST_STATE_DIR".into(),
+        d.path().display().to_string(),
+    )]);
+    let loaded = mattermost_mcp::config::Config::load_environment(values.clone());
+    assert!(parse(&loaded).is_err());
+    values.insert("MATTERMOST_TSNET_ALLOW".into(), "*".into());
+    let loaded = mattermost_mcp::config::Config::load_environment(values);
+    assert!(parse(&loaded).unwrap().is_some());
+}
