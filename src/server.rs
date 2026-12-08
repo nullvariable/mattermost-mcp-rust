@@ -20,13 +20,26 @@ use tokio::{
 pub struct Server {
     pub client: Client,
     typing: Arc<Mutex<Option<JoinHandle<()>>>>,
+    notifications: Option<(
+        tokio::sync::broadcast::Sender<CustomNotification>,
+        tokio_util::sync::CancellationToken,
+    )>,
 }
 impl Server {
     pub fn new(client: Client) -> Self {
         Self {
             client,
             typing: Arc::default(),
+            notifications: None,
         }
+    }
+    pub fn with_notifications(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<CustomNotification>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.notifications = Some((tx, stop));
+        self
     }
     pub async fn stop_typing(&self) {
         if let Some(task) = self.typing.lock().await.take() {
@@ -192,6 +205,26 @@ impl ServerHandler for Server {
             .tool(&request.name, json!(request.arguments.unwrap_or_default()))
             .await
             .into())
+    }
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Some((tx, stop)) = &self.notifications {
+            let mut rx = tx.subscribe();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut closed_check = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = closed_check.tick() => { if context.peer.is_transport_closed() { break; } },
+                        message = rx.recv() => match message {
+                            Ok(n) => { if context.peer.send_notification(ServerNotification::CustomNotification(n)).await.is_err() { break; } },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { tracing::warn!("[tsnet] slow notification consumer lost events"); },
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
     }
     async fn on_custom_notification(
         &self,

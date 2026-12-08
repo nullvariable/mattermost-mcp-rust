@@ -10,7 +10,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = "0.3"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
@@ -19,7 +19,13 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+axum = { version = "0.8", features = ["ws"] }
+tempfile = "3"
+nix = { version = "0.30", features = ["signal"] }
+
 [dev-dependencies]
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"] }
 axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"

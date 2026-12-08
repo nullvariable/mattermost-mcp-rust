@@ -38,20 +38,26 @@ pub struct Posted {
 pub struct Client {
     pub config: Arc<Config>,
     http: reqwest::Client,
+    proxy: Option<std::net::SocketAddr>,
     bot: Arc<OnceCell<String>>,
     team: Arc<OnceCell<String>>,
 }
 impl Client {
     pub fn new(config: Config) -> Result<Self> {
+        Self::with_proxy(config, None)
+    }
+    pub fn with_proxy(config: Config, proxy: Option<std::net::SocketAddr>) -> Result<Self> {
+        let mut http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(address) = proxy {
+            http = http.proxy(reqwest::Proxy::https(format!("http://{address}"))?);
+        }
         Ok(Self {
             config: Arc::new(config),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                // reqwest otherwise honours *_PROXY env vars; the websocket never
-                // does, and a plaintext proxy would see the bearer token.
-                .no_proxy()
-                .build()?,
+            http: http.build()?,
+            proxy,
             bot: Arc::new(OnceCell::new()),
             team: Arc::new(OnceCell::new()),
         })
@@ -187,7 +193,7 @@ impl Client {
             let mut seq = 1_u64;
             loop {
                 if self.bot_id().await.is_ok()
-                    && let Ok((socket, _)) = connect_async(websocket_url(&self.config.url)).await
+                    && let Ok((socket, _)) = self.connect_websocket().await
                 {
                     backoff.reset();
                     tracing::info!("Mattermost websocket connected");
@@ -201,6 +207,24 @@ impl Client {
             }
         };
         tokio::select! { _ = stop.cancelled() => {}, _ = work => {} }
+    }
+    async fn connect_websocket(
+        &self,
+    ) -> Result<(
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    )> {
+        let url = websocket_url(&self.config.url);
+        if let Some(address) = self.proxy {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let stream = crate::tailscale::transport::connect_proxy(address, &url).await?;
+                Ok(tokio_tungstenite::client_async_tls(url, stream).await?)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Mattermost WSS timed out"))?
+        } else {
+            Ok(connect_async(url).await?)
+        }
     }
     /// Drives one connected socket until it is lost, then returns.
     async fn session(

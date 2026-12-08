@@ -15,9 +15,16 @@ async fn main() {
     }
 }
 async fn run() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let config = Config::from_map(env.clone())?;
+    let env = Config::load_environment(env);
+    let tsnet =
+        mattermost_mcp::tailscale::auth::Config::parse(&env, &config.state_dir, &config.channel)?;
     std::fs::create_dir_all(&config.state_dir)?;
     std::fs::create_dir_all(&config.dedup_dir)?;
+    if let Some(tsnet) = tsnet {
+        return mattermost_mcp::tailscale::runtime::run(config, tsnet).await;
+    }
     let client = Client::new(config)?;
     let server = Server::new(client.clone());
     let service = server.clone().serve(rmcp::transport::stdio()).await?;

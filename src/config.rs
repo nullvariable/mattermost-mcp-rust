@@ -16,14 +16,20 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         Self::from_map(std::env::vars().collect())
     }
-    pub fn from_map(mut env: HashMap<String, String>) -> Result<Self> {
-        let state_dir = env
-            .get("MATTERMOST_STATE_DIR")
+    pub fn load_environment(mut env: HashMap<String, String>) -> HashMap<String, String> {
+        let state_dir = Self::state_directory(&env);
+        Self::load_dotenv(&mut env, &state_dir);
+        env
+    }
+    fn state_directory(env: &HashMap<String, String>) -> PathBuf {
+        env.get("MATTERMOST_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(env.get("HOME").map(String::as_str).unwrap_or("."))
                     .join(".claude/channels/mattermost")
-            });
+            })
+    }
+    fn load_dotenv(env: &mut HashMap<String, String>, state_dir: &std::path::Path) {
         if let Ok(body) = std::fs::read_to_string(state_dir.join(".env")) {
             for line in body.lines() {
                 if let Some((key, value)) = line.split_once('=')
@@ -34,6 +40,10 @@ impl Config {
                 }
             }
         }
+    }
+    pub fn from_map(mut env: HashMap<String, String>) -> Result<Self> {
+        let state_dir = Self::state_directory(&env);
+        Self::load_dotenv(&mut env, &state_dir);
         let required = |key: &str| -> Result<String> {
             match env.get(key).filter(|s| !s.is_empty()) {
                 Some(s) => Ok(s.clone()),
