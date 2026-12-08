@@ -45,6 +45,9 @@ impl Client {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
+                // reqwest otherwise honours *_PROXY env vars; the websocket never
+                // does, and a plaintext proxy would see the bearer token.
+                .no_proxy()
                 .build()?,
             bot: Arc::new(OnceCell::new()),
             team: Arc::new(Mutex::new(None)),

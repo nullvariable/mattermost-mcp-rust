@@ -135,6 +135,47 @@ async fn official_sdk_client_initializes_lists_calls_and_relays_over_stdio() {
     );
     client.cancel().await.unwrap();
 }
+#[tokio::test]
+async fn ambient_proxy_environment_is_ignored() {
+    let mm = Fake::new().await;
+    let dir = tempdir();
+    // A dead proxy: if the REST client honoured these, every call would fail
+    // (and a plaintext proxy would see the bearer token).
+    let dead_proxy = "http://127.0.0.1:9";
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mattermost-mcp"));
+    command
+        .env_clear()
+        .env("MATTERMOST_URL", &mm.url)
+        .env("MATTERMOST_BOT_TOKEN", "token-placeholder")
+        .env("MATTERMOST_CHANNEL_ID", "channel-placeholder")
+        .env("MATTERMOST_STATE_DIR", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("MATTERMOST_PING_INTERVAL_MS", "0")
+        .env("HTTP_PROXY", dead_proxy)
+        .env("http_proxy", dead_proxy)
+        .env("ALL_PROXY", dead_proxy)
+        .env("all_proxy", dead_proxy);
+    let client = tokio::time::timeout(
+        Duration::from_secs(5),
+        Probe::default().serve(TokioChildProcess::new(command).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("post")
+                .with_arguments(json!({"text":"direct"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap()["content"][0]["text"],
+        "sent"
+    );
+    assert_eq!(mm.requests("/api/v4/posts").len(), 1);
+    client.cancel().await.unwrap();
+}
 #[test]
 fn missing_configuration_exits_one_with_clear_stderr_and_clean_stdout() {
     let dir = tempdir();
