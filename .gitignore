@@ -2,3 +2,6 @@
 **/*.rs.bk
 *.pdb
 .env
+/.cargo-home
+/test-state
+/*.log

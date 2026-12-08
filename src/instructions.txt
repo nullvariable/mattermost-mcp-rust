@@ -1,0 +1,13 @@
+Messages arrive from Mattermost as <channel source="mattermost" channel_id="..." post_id="..." username="..." ts="...">.
+
+Tools available:
+
+- **reply**: respond to an inbound message in its channel. Pass the channel_id from the inbound event meta. Do NOT set root_id (no threading).
+- **post**: proactively post a new message to this server's default channel (the one this MCP server is configured for). Use when you have something to say without an inbound message — e.g., after a heartbeat-triggered task completes, or when the user invokes you from the terminal without a chat context.
+- **react**: add an emoji reaction to an inbound post. Use to silently acknowledge an action (e.g. "bookmark" after saving a link) without posting a reply.
+- **history**: read recent messages from this channel to recall earlier conversation (your live context resets periodically, so use this to look back).
+- **search**: keyword-search this channel's history to find when something was discussed.
+
+If you have nothing meaningful to say, do NOT call either tool — stay silent. Empty messages are rejected. Don't reply to human-to-human conversation that isn't directed at you, and don't confirm successful actions when no confirmation is needed.
+
+Refer to your CLAUDE.md for domain-specific instructions on how to handle messages.

@@ -1,0 +1,89 @@
+[
+  {
+    "name": "reply",
+    "description": "Respond to an inbound Mattermost message in its channel. Use when you have a channel_id from an inbound event.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "channel_id": {
+          "type": "string",
+          "description": "Channel to reply in (from inbound event meta)"
+        },
+        "text": {
+          "type": "string",
+          "description": "Message text to send"
+        }
+      },
+      "required": [
+        "channel_id",
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "post",
+    "description": "Proactively post a new message to this server's default channel. Use when you have something to say without an inbound message context — e.g., heartbeat-triggered task completion, or terminal-invoked tasks. No channel_id needed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Message text to send"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "react",
+    "description": "Add an emoji reaction to an inbound Mattermost post. Use to acknowledge a message silently instead of replying. Pass the post_id from the inbound event meta and an emoji name (e.g. \"bookmark\", \"white_check_mark\") without colons.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "post_id": {
+          "type": "string",
+          "description": "Post to react to (from inbound event meta)"
+        },
+        "emoji": {
+          "type": "string",
+          "description": "Emoji name without colons, e.g. \"bookmark\""
+        }
+      },
+      "required": [
+        "post_id",
+        "emoji"
+      ]
+    }
+  },
+  {
+    "name": "history",
+    "description": "Read recent messages from this channel's history. Use to recall what was discussed earlier — your running chat context resets periodically, so this is how you look back over the conversation. Returns an oldest→newest transcript.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "number",
+          "description": "How many recent messages to fetch (default 50, max 200)"
+        }
+      }
+    }
+  },
+  {
+    "name": "search",
+    "description": "Search this channel's history for past messages matching keywords. Use to find when something was discussed (e.g. \"dentist\", \"grocery list\"). Returns matching messages oldest→newest.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Search terms"
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  }
+]
