@@ -115,15 +115,15 @@ Measured locally on Linux with Rust 1.95.0; these are individual observations, n
 
 Release settings are `strip = true`, `lto = "thin"`. The two build timing instruments differ; the literal readings above are retained rather than reconciling them into a claimed benchmark. No fully cold download/build or TypeScript runtime performance benchmark was made. Source counts exclude Cargo.lock, documentation, and generated dependencies. The reference includes substantial excluded tmux/attachment code, so the smaller Rust source count is not a language-efficiency comparison.
 
-MCP initialization does not wait for Mattermost networking: the client starts the HTTP identity lookup/websocket worker after the MCP handshake. Actual inbound readiness additionally depends on REST, websocket connection, backfill, and username lookup latency. The startup sample measures MCP readiness only. There is no external runtime or child process on the production path.
+MCP initialization does not wait for Mattermost networking: the client starts the HTTP identity lookup/websocket worker after the MCP handshake. Actual inbound readiness additionally depends on REST, websocket connection, backfill, and username lookup latency. The startup sample measures MCP readiness only. There is no external runtime or child process on the default production path (TSNET mode adds a child `tailscaled`; see the addendum).
 
 ## Limits, omitted scope, and Rust findings
 
-No core tool or required behavior is stubbed. No live production integration, sustained load test, power-loss test, Windows/macOS run, or adversarial filesystem test was performed. TLS code builds, but local fixture traffic is plaintext; certificate deployment behavior is unverified. Proxies are never used: REST ignores `*_PROXY` and tokio-tungstenite has no proxy support.
+No core tool or required behavior is stubbed. No live production integration, sustained load test, power-loss test, Windows/macOS run, or adversarial filesystem test was performed. TLS code builds, but local fixture traffic is plaintext; certificate deployment behavior is unverified. Ambient proxies are never used: REST ignores `*_PROXY` and tokio-tungstenite has no proxy support. The only proxy is the TSNET service-auth loopback CONNECT proxy described in the addendum.
 
 Inherited delivery limits matter: a single newest-50 backfill page cannot recover longer outages; strict `create_at > last.create_at` excludes distinct posts at the saved timestamp. Initial seeding can similarly miss history if the initial REST fetch fails before a newer live post advances state. State persistence and disk claiming happen before the MCP notification is acknowledged: a crash or failed output in that window can suppress replay. Pruned claims allow old duplicates to be delivered again. Exactly-once delivery is not guaranteed. There is no explicit websocket handshake timeout beyond underlying network behavior, although cancellation interrupts a pending connect. Typing is best-effort.
 
-Excluded and absent: all tmux injection/idle detection/queue/direct-command paths, attachment downloads and file refs, GlitchTip/Sentry, and cross-process typing stop-marker broadcasting. Attachment-only live events remain empty messages, matching the source with downloads disabled. No Tailscale HTTP/SSE transport, feature flag, or FFI experiment was added. That optional stretch goal was not attempted; this port makes no claim that native Tailscale embedding is infeasible.
+Excluded and absent: all tmux injection/idle detection/queue/direct-command paths, attachment downloads and file refs, GlitchTip/Sentry, and cross-process typing stop-marker broadcasting. Attachment-only live events remain empty messages, matching the source with downloads disabled. The optional Tailscale identity feature was added later; see the addendum at the end of this file.
 
 Rust made socket lifecycle ownership, typed malformed-event rejection, cancellation, portable atomic claims, and shared caches straightforward. Rust made SDK version-specific response types and async ownership boundaries more explicit work; compile times and dependency feature unification also required attention. Those costs are visible in the measured builds. There were no unresolved borrow-checker blockers and no need to abandon the official SDK.
 
@@ -149,3 +149,51 @@ A second agent reviewed the port against the 14 behaviors in `docs/PORTING.md` (
 - An unknown tool name returns an `isError` result rather than a JSON-RPC error. The brief does not specify this case.
 
 **Final verification** (`CARGO_HOME=$PWD/.cargo-home`): `cargo fmt --all --check` clean, `cargo build` clean, `cargo clippy --all-targets -- -D warnings` clean, and `cargo test` reports 30 passed, 0 failed, 0 ignored (client 13, inbound 10, server 4, stdio 3). That is the 28 original tests, none deleted or weakened, plus the two new regression tests. The ping-interval assertion extends an existing config test.
+
+## Addendum: Tailscale identity authentication
+
+The optional Tailscale identity feature (brief: `docs/TAILSCALE-AUTH.md`; locked contract: `janus-public/docs/tailscale-auth.md`) is implemented in full: config contract, client auth (`LISTEN`/`ALLOW`) and service auth (`EXPECT_MM_DEVICE`). User-facing mechanism, deployment and validation details are in [docs/tailscale-auth.md](docs/tailscale-auth.md). Nothing is stubbed. The feature was built by one agent (commit `646db37`), which stopped at its usage limit with the child-monitor fix uncommitted; a second agent reviewed, committed (`bf57e95`) and documented it. The first agent left no engineering log, so the walls below are reconstructed from the code, its comments and the uncommitted diff, not from a record of attempts.
+
+**Mechanism.** A child `tailscaled --tun=userspace-networking` with the reference's exact flags, the `tailscale` CLI for `serve reset`/`up`/`serve --bg`, and the LocalAPI over the child's Unix socket for status, WhoIs and `ts-dial`. The investigation of `tailscale` 0.7.1 (tailscale-rs preview) and `tsnet` 0.1.0 (libtailscale FFI) is in the doc's "Mechanism investigation" section, with source evidence. In short: tailscale-rs lists HTTPS certificates, Serve and MagicDNS as unsupported, so it cannot serve the inbound half, and its peer-lookup API was not shown to carry the WhoIs fields. `tsnet`'s C API has no WhoIs, certificate or Serve call and needs Go at build time. It might reach WhoIs through `tailscale_loopback`'s LocalAPI, but it was not built or tested. Child `tailscaled` was the only path known to deliver the whole contract.
+
+**What the integration required.**
+
+- `Config::load_environment` was split out of `Config::from_map`, so TSNET values come from the same state-dir `.env` loader with process precedence. `main.rs` parses the TSNET config after the base config and only then enters `tailscale::runtime`.
+- rmcp's `transport-streamable-http-server` feature plus `axum` for the backend, `nix` for SIGTERM and `tempfile` for the key directory. No native or Go dependency.
+- `Server::with_notifications` plus `on_initialized`. Each initialized session (stdio and every remote one) subscribes to a 512-slot broadcast of inbound Mattermost notifications. In the default build `notifications` is `None`, so this does nothing.
+- `Client::with_proxy`: REST through `reqwest::Proxy::https(<loopback>)`, with ambient proxies and redirects still disabled. WSS goes through the same proxy via `connect_proxy` and then `client_async_tls`.
+
+**Walls and workarounds.**
+
+1. **rmcp's Host allowlist.** `StreamableHttpServerConfig` defaults to loopback-only `allowed_hosts`. Serve keeps the external `Host`, so every proxied request would be rejected. The list is cleared (`http.rs`); the mandatory WhoIs, `/mcp` and `Origin` checks run before rmcp sees the request.
+2. **Body cap before dispatch.** rmcp's `max_request_body_bytes` applies inside the SDK. To bound chunked bodies before a session slot is reserved, the backend reads POST bodies itself with `to_bytes(body, 1 MiB)` and a 30 s timeout, then rebuilds the request.
+3. **Atomic session cap.** Concurrent `initialize` requests could each see 127 sessions. A creation mutex serializes session creation only; `http_concurrent_session_cap_is_atomic` checks 128 accepted and 4 refused.
+4. **`ts-dial` upgrade framing.** No hyper upgrade client over a Unix socket was used. The request is written by hand and the response head is read one byte at a time up to `\r\n\r\n` (8 KiB cap), so tunnel bytes coalesced with the `101` are not swallowed by a buffered reader.
+5. **tokio-tungstenite has no proxy support.** The websocket opens the CONNECT tunnel itself (`connect_proxy`) and runs TLS over it, so the WSS and REST paths share one verified proxy and keep hostname validation.
+6. **Child monitor rework (the uncommitted fix).** Originally `Node` owned the `Child`. Death was only noticed by `try_wait` in the readiness loop and by `node.exited()` in the runtime's final `select!`. That select is reached only after `PinnedService::new`, `client.bot_id()` and `serve --bg` finish. A child that died during `serve reset`/`up` went unnoticed until the 35 s CLI timeout. A child that died while Mattermost startup was pending was not noticed at all. `exited(&mut self)` also needed a mutable borrow of the node that the work future already borrowed. Now a monitor task owns the `Child` and cancels a `dead` token on exit, or SIGTERMs it with a 3 s kill fallback when `shutdown` fires. Startup selects on `dead` (`node.rs`) and so does the whole runtime (`runtime.rs`), which exits 1 with `[tsnet] child tailscaled exited; terminating bridge`. `Drop` now cancels `shutdown` rather than `start_kill`, and `kill_on_drop(true)` remains as a fallback if the runtime drops the monitor. The fix added the end-to-end runtime test (real binary, fan-out to stdio and SSE, stdin EOF keeps serving, SIGKILL of the child exits 1 without the key in stderr), a cancellation-during-`up` test and a `.env`-precedence test. The fake `tailscaled` gained a WhoIs answer for the end-to-end test.
+7. **`serve reset` on a fresh node.** Matches the reference after its fix `d3f9f0b`: tolerated only when `tailscaled.state` was absent before launch. The Roc port reproduced the real failure (`netMap is nil`) against tailscale 1.104.5; this port did not run a real daemon.
+
+**Contract review (second agent).** Each area was checked against the brief and the reference's `tailscale-auth.ts`, and all conform: empty vs unset, unknown names, ALLOW grammar and the user/tag rule, WhoIs deny-and-log even for `*`, stable-ID session binding with per-request reauth, `Origin`, `/mcp` only, the 1 MiB and 128 limits, IP+ID pinning with WhoIs before and after each dial, fail-closed `403` before the tunnel opens, no direct fallback, the key never in argv or logs, the 0600 key file removed on every path, the reset rule, and child death ending the bridge. No code change was needed beyond committing the monitor fix. Two parser edge cases match the reference rather than the prose: `LISTEN=:0080` is port 80, and `device:host.` (trailing dot) is rejected at parse time.
+
+**Tests.** `cargo test` reports 46 passed, 0 failed: client 13, inbound 10, server 4, stdio 3 (the 30 pre-feature tests, unchanged) plus tailscale 16. The tailscale suite takes about 35 s because the CLI-timeout test waits out the real 35 s kill. It needs `python3`, which runs the fake `tailscale`/`tailscaled` fixtures. `default_stdio_is_byte_identical_to_baseline` compares the default stdio `initialize` + `tools/list` against a recorded fixture.
+
+**Measurements.**
+
+| Item | Observed result |
+| --- | --- |
+| Stripped release binary before the feature | 9,366,600 bytes (8.93 MiB), measured at the pre-feature commit. |
+| Stripped release binary after (`bf57e95`, `cargo build --release`) | 12,361,296 bytes (11.79 MiB): +2,994,696 bytes, +32%. |
+| Release build after the feature, dependencies cached | Cargo reported 29.11 s. |
+| Production source added, `git diff --shortstat 8bccb65 HEAD -- src` | 1,028 insertions, 13 deletions. 940 lines in `src/tailscale/` (auth 243, http 178, node 213, runtime 101, transport 199, mod 6), the rest in client/config/server/main/lib. |
+| Test source added | `tests/tailscale.rs` 998 lines, plus 51 lines of Python fixtures and a 4-line baseline fixture. |
+
+`axum` is a production dependency with its `ws` feature enabled. Only the tests need `ws`, so dropping it may shrink the binary; this was not measured.
+
+**Honest gaps and limits.**
+
+- No live tailnet validation: no enrollment, certificate issuance, ACL enforcement, real Serve `X-Forwarded-For` overwrite, real `ts-dial` against `tailscaled`, real remote MCP client through Serve, or custom control plane. No real `tailscale`/`tailscaled` binary was run in this port.
+- Fixtures are plaintext loopback and fake executables. The fake LocalAPI follows the reference's documented JSON shapes. Only the service-proxy test uses real TLS, with an `rcgen` self-signed certificate.
+- Loopback is not a security boundary against other local processes. A local process can forge `X-Forwarded-For` to the backend or reach the LocalAPI socket. This is the reference's trust model, documented in the doc.
+- Sessions are never reclaimed except by `DELETE` or restart. An open SSE stream is not re-authenticated. The notification broadcast drops events for a lagging consumer and logs a warning.
+- After SIGKILL of the bridge, `owner.lock` remains by design and the child relies on `kill_on_drop` or the supervisor. Linux (WSL2) only; Unix sockets and signals rule out Windows.
+- Hostname pinning is per process, not persisted, as the contract states.
