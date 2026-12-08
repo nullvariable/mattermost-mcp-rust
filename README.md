@@ -2,7 +2,7 @@
 
 A Rust stdio MCP server bridging one Mattermost channel to an agent. Incoming posts become `notifications/claude/channel` notifications; the agent uses `reply`, `post`, `react`, `history`, and `search` to interact with Mattermost.
 
-The core port is implemented and covered by 28 passing tests against local HTTP/websocket servers, subprocesses, and an official MCP SDK client over stdio. Uses the official `rmcp` 3.12.1 SDK. No required behavior is stubbed. Production Mattermost and interactive agent applications have not been tested. A client must support the experimental channel notifications to receive inbound chat; ordinary MCP tool support alone is insufficient.
+The core port is implemented and covered by 30 passing tests against local HTTP/websocket servers, subprocesses, and an official MCP SDK client over stdio. Uses the official `rmcp` 3.12.1 SDK. No required behavior is stubbed. Production Mattermost and interactive agent applications have not been tested. A client must support the experimental channel notifications to receive inbound chat; ordinary MCP tool support alone is insufficient.
 
 ## Build and run
 
