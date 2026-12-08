@@ -207,3 +207,13 @@ async fn socket_loss_mid_backfill_does_not_advance_past_held_history() {
     assert_eq!(run.receive().await.post.id, "history");
     assert_eq!(run.receive().await.post.id, "live");
 }
+#[tokio::test]
+async fn websocket_url_swaps_only_a_leading_http_scheme() {
+    let mm = Fake::new().await;
+    let dir = tempdir();
+    let mut config = mm.config(dir.path(), 0);
+    // REST accepts a case-insensitive scheme, so the websocket must too.
+    config.url = config.url.replacen("http", "HTTP", 1);
+    let _run = mm.start(config).await;
+    assert_eq!(mm.state.connections.load(Ordering::SeqCst), 1);
+}

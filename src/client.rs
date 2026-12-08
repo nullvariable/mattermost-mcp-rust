@@ -9,8 +9,11 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, OnceCell, mpsc};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio::{
+    net::TcpStream,
+    sync::{Mutex, OnceCell, mpsc},
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,89 +183,103 @@ impl Client {
             let mut delivered = Delivered::default();
             let mut seq = 1_u64;
             loop {
-                if self.bot_id().await.is_ok() {
-                    let url = self.config.url.replacen("http", "ws", 1) + "/api/v4/websocket";
-                    if let Ok((mut socket, _)) = connect_async(url).await {
-                        backoff.reset();
-                        tracing::info!("Mattermost websocket connected");
-                        let auth = json!({"seq":seq,"action":"authentication_challenge","data":{"token":self.config.token}});
-                        seq += 1;
-                        if socket
-                            .send(Message::Text(auth.to_string().into()))
-                            .await
-                            .is_ok()
-                        {
-                            let backfill = self.backfill();
-                            tokio::pin!(backfill);
-                            let mut filling = true;
-                            let mut held = Vec::new();
-                            let period = if self.config.ping_interval.is_zero() {
-                                Duration::from_secs(86400)
-                            } else {
-                                self.config.ping_interval
-                            };
-                            let mut ticks = tokio::time::interval_at(
-                                tokio::time::Instant::now() + period,
-                                period,
-                            );
-                            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            let mut awaiting = false;
-                            loop {
-                                tokio::select! {
-                                    result = &mut backfill, if filling => {
-                                        filling = false;
-                                        match result {
-                                            Ok(events) => for ev in events { self.deliver(ev, &mut delivered, &tx).await; },
-                                            Err(_) => tracing::warn!("Mattermost backfill failed"),
-                                        }
-                                        for ev in held.drain(..) { self.deliver(ev, &mut delivered, &tx).await; }
-                                    }
-                                    frame = socket.next() => {
-                                        awaiting = false;
-                                        match frame {
-                                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                                            Some(Ok(frame)) => {
-                                                if let Some(ev) = parse_event(frame.to_text().unwrap_or(""), &self.config.channel) {
-                                                    if filling { held.push(ev); } else { self.deliver(ev, &mut delivered, &tx).await; }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ = ticks.tick(), if !self.config.ping_interval.is_zero() => {
-                                        if awaiting { break; }
-                                        awaiting = true;
-                                        let ping = json!({"seq":seq,"action":"ping"}); seq += 1;
-                                        if socket.send(Message::Text(ping.to_string().into())).await.is_err() { break; }
-                                    }
-                                }
-                            }
-                            // Complete the snapshot before held live posts even if the socket
-                            // was lost; otherwise a newer live position could skip history.
-                            if filling {
-                                match backfill.await {
-                                    Ok(events) => {
-                                        for ev in events {
-                                            self.deliver(ev, &mut delivered, &tx).await;
-                                        }
-                                    }
-                                    Err(_) => tracing::warn!(
-                                        "Mattermost backfill failed after socket loss"
-                                    ),
-                                }
-                            }
-                            for ev in held {
-                                self.deliver(ev, &mut delivered, &tx).await;
-                            }
-                        }
-                        // Dropping the sole socket owner tears down TCP. There is only
-                        // one path to the delay below, even on simultaneous close/timeout.
-                    }
+                if self.bot_id().await.is_ok()
+                    && let Ok((socket, _)) = connect_async(websocket_url(&self.config.url)).await
+                {
+                    backoff.reset();
+                    tracing::info!("Mattermost websocket connected");
+                    self.session(socket, &mut seq, &mut delivered, &tx).await;
+                    // `session` consumed and dropped the sole socket owner. There is
+                    // only one path to the delay below, even on simultaneous
+                    // close/timeout.
                 }
                 tracing::warn!("Mattermost disconnected; retrying");
                 tokio::time::sleep(backoff.next_delay()).await;
             }
         };
         tokio::select! { _ = stop.cancelled() => {}, _ = work => {} }
+    }
+    /// Drives one connected socket until it is lost, then returns.
+    async fn session(
+        &self,
+        mut socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        seq: &mut u64,
+        delivered: &mut Delivered,
+        tx: &mpsc::Sender<Posted>,
+    ) {
+        let auth = json!({"seq":*seq,"action":"authentication_challenge","data":{"token":self.config.token}});
+        *seq += 1;
+        if socket
+            .send(Message::Text(auth.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let backfill = self.backfill();
+        tokio::pin!(backfill);
+        let mut filling = true;
+        let mut held = Vec::new();
+        let keepalive = !self.config.ping_interval.is_zero();
+        let period = if keepalive {
+            self.config.ping_interval
+        } else {
+            Duration::from_secs(86400)
+        };
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut awaiting = false;
+        loop {
+            tokio::select! {
+                result = &mut backfill, if filling => {
+                    filling = false;
+                    self.deliver_backfill(result, delivered, tx).await;
+                    for ev in std::mem::take(&mut held) { self.deliver(ev, delivered, tx).await; }
+                }
+                frame = socket.next() => {
+                    awaiting = false;
+                    match frame {
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                        Some(Ok(frame)) => {
+                            if let Some(ev) = parse_event(frame.to_text().unwrap_or(""), &self.config.channel) {
+                                if filling { held.push(ev); } else { self.deliver(ev, delivered, tx).await; }
+                            }
+                        }
+                    }
+                }
+                _ = ticks.tick(), if keepalive => {
+                    if awaiting { break; }
+                    awaiting = true;
+                    let ping = json!({"seq":*seq,"action":"ping"});
+                    *seq += 1;
+                    if socket.send(Message::Text(ping.to_string().into())).await.is_err() { break; }
+                }
+            }
+        }
+        drop(socket);
+        // Complete the snapshot before held live posts even if the socket
+        // was lost; otherwise a newer live position could skip history.
+        if filling {
+            self.deliver_backfill(backfill.await, delivered, tx).await;
+        }
+        for ev in held {
+            self.deliver(ev, delivered, tx).await;
+        }
+    }
+    async fn deliver_backfill(
+        &self,
+        result: Result<Vec<Posted>>,
+        delivered: &mut Delivered,
+        tx: &mpsc::Sender<Posted>,
+    ) {
+        match result {
+            Ok(events) => {
+                for ev in events {
+                    self.deliver(ev, delivered, tx).await;
+                }
+            }
+            Err(_) => tracing::warn!("Mattermost backfill failed"),
+        }
     }
     async fn backfill(&self) -> Result<Vec<Posted>> {
         let last = state::load(&self.config.state_file());
@@ -299,6 +316,15 @@ impl Client {
         }
         self.persist(&ev.post);
         let _ = tx.send(ev).await;
+    }
+}
+/// `{base with a leading http(s) scheme swapped for ws(s)}/api/v4/websocket`.
+fn websocket_url(base: &str) -> String {
+    match base.get(..4) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+            format!("ws{}/api/v4/websocket", &base[4..])
+        }
+        _ => format!("{base}/api/v4/websocket"),
     }
 }
 fn parse_posts(v: Value) -> Vec<Post> {
